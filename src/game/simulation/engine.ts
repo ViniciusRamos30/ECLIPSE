@@ -6,7 +6,11 @@ import {
   getRiftById,
   getSkillsForClass,
 } from '@/src/game/content/data';
-import { computeUnitStats } from '@/src/game/formulas/stats';
+import {
+  RULES_VERSION,
+  WORLD_BOSS_ENCOUNTER_HP,
+  computeUnitStats,
+} from '@/src/game/formulas/stats';
 import type {
   AIPriority,
   ArenaOpponent,
@@ -38,8 +42,18 @@ interface SimUnit extends CombatUnitSnapshot {
   armorBreakTimer: number;
   critBuffTimer: number;
   burnTimer: number;
+  burnTickTimer: number;
+  burnDamage: number;
+  burnSourceId?: string;
+  burnSourceName?: string;
   skillLevel: number;
   skills: SkillDef[];
+  passiveBonus: {
+    critDmgBonus: number;
+    energyResonance: boolean;
+    summonBoost: boolean;
+    harmonyAura: boolean;
+  };
   enemySkill?: { name: string; multiplier: number; aoe: boolean };
 }
 
@@ -87,21 +101,36 @@ function snapshotMaps(allUnits: SimUnit[]) {
 
 export function buildAllyUnits(save: GameSaveState): SimUnit[] {
   const result: SimUnit[] = [];
+  const seenUnitIds = new Set<string>();
   for (const slot of save.formation) {
-    if (!slot.unitId) continue;
+    if (!slot.unitId || seenUnitIds.has(slot.unitId)) continue;
     const prog = save.units[slot.unitId];
     if (!prog || !prog.unlocked) continue;
+    seenUnitIds.add(slot.unitId);
+
     const isProtag = slot.unitId === 'protagonist';
     const def = isProtag ? undefined : getHunterById(slot.unitId);
     const hunterClass: HunterClass = isProtag
       ? save.protagonist.primaryClass
       : def?.hunterClass ?? 'Guerreiro';
-    const stats = computeUnitStats(
+    const baseStats = computeUnitStats(
       prog,
       save.inventory,
       save.protagonist.primaryClass,
       save.organization.facilities.forja
     );
+    // Apply class passive stat bonuses (GDD / ECLIPSE 1.1)
+    const stats = { ...baseStats };
+    if (hunterClass === 'Guerreiro' && slot.line === 'front') {
+      stats.def = Math.round(stats.def * 1.12);
+    }
+    if (hunterClass === 'Assassino') {
+      stats.crit = Math.min(95, stats.crit + 8);
+    }
+    if (hunterClass === 'Arqueiro') {
+      stats.spd = Math.round(stats.spd + 10);
+    }
+
     const classSkills = getSkillsForClass(hunterClass);
 
     const cloakAccentMap = {
@@ -149,8 +178,16 @@ export function buildAllyUnits(save: GameSaveState): SimUnit[] {
       armorBreakTimer: 0,
       critBuffTimer: 0,
       burnTimer: 0,
+      burnTickTimer: 0,
+      burnDamage: 0,
       skillLevel: prog.skillLevel,
       skills: classSkills,
+      passiveBonus: {
+        critDmgBonus: hunterClass === 'Assassino' ? 0.15 : 0,
+        energyResonance: hunterClass === 'Mago',
+        summonBoost: hunterClass === 'Invocador',
+        harmonyAura: hunterClass === 'Suporte',
+      },
     });
   }
   return result;
@@ -190,8 +227,16 @@ function buildEnemyWave(enemyIds: string[], waveIdx: number, scale = 1): SimUnit
       armorBreakTimer: 0,
       critBuffTimer: 0,
       burnTimer: 0,
+      burnTickTimer: 0,
+      burnDamage: 0,
       skillLevel: 1,
       skills: [],
+      passiveBonus: {
+        critDmgBonus: 0,
+        energyResonance: false,
+        summonBoost: false,
+        harmonyAura: false,
+      },
       enemySkill: {
         name: def.skillName,
         multiplier: def.skillMultiplier,
@@ -229,14 +274,17 @@ function applyDamage(
   rng: () => number
 ): { damage: number; isCrit: boolean; blocked: number } {
   const skillBoost = 1 + (attacker.skillLevel - 1) * 0.05;
+  const resonanceBoost = attacker.passiveBonus.energyResonance
+    ? 1 + (attacker.energy / attacker.maxEnergy) * 0.18
+    : 1;
   const effectiveDef = target.armorBreakTimer > 0 ? target.def * 0.72 : target.def;
   const mitigation = 100 / (100 + effectiveDef * 1.15);
   const critChance = attacker.crit + (attacker.critBuffTimer > 0 ? 20 : 0);
   const isCrit = rng() * 100 < critChance;
   const variance = 0.92 + rng() * 0.16;
 
-  let raw = attacker.atk * multiplier * skillBoost * mitigation * variance;
-  if (isCrit) raw *= 1.55;
+  let raw = attacker.atk * multiplier * skillBoost * resonanceBoost * mitigation * variance;
+  if (isCrit) raw *= 1.55 + attacker.passiveBonus.critDmgBonus;
   const finalDmg = Math.max(8, Math.round(raw));
 
   let remaining = finalDmg;
@@ -259,16 +307,24 @@ function chooseAllyAction(actor: SimUnit, livingAllies: SimUnit[], livingEnemies
 
   const lowestAllyRatio = Math.min(...livingAllies.map((a) => a.hp / a.maxHp));
   const readyActives = actives.filter((s) => (actor.cooldowns[s.id] ?? 0) <= 0);
+  const hasBoss = livingEnemies.some((e) => e.isBoss);
 
-  // Priority: Heal allies with low HP
-  if (actor.aiPriority === 'heal_low' || lowestAllyRatio < 0.62) {
+  // Respect player AI priority: heal_low triggers < 78%; other roles only override in emergency (< 45%)
+  if (actor.aiPriority === 'heal_low' || (actor.hunterClass === 'Suporte' && lowestAllyRatio < 0.45)) {
     const healOrShield = readyActives.find((s) => s.effect === 'heal' || s.effect === 'shield');
     if (healOrShield && lowestAllyRatio < 0.78) return healOrShield;
   }
 
-  // Priority: Trigger supreme when energy is full
+  // Trigger supreme according to AI priority
   if (supreme && actor.energy >= supreme.energyCost) {
-    if (actor.aiPriority === 'supreme_ready' || livingEnemies.length >= 1) {
+    const shouldCastSupreme =
+      actor.aiPriority === 'supreme_ready' ||
+      (actor.aiPriority === 'aoe_cluster' && (livingEnemies.length >= 2 || hasBoss)) ||
+      (actor.aiPriority === 'heal_low' && lowestAllyRatio <= 0.75) ||
+      (actor.aiPriority === 'protect_ally' && lowestAllyRatio <= 0.65) ||
+      (actor.aiPriority === 'focus_threat' && (hasBoss || livingEnemies.length >= 1));
+
+    if (shouldCastSupreme) {
       if (actor.hunterClass === 'Suporte' && lowestAllyRatio > 0.85 && actor.aiPriority === 'heal_low') {
         // Save support supreme until team actually needs healing
       } else {
@@ -281,6 +337,12 @@ function chooseAllyAction(actor: SimUnit, livingAllies: SimUnit[], livingEnemies
   if (actor.aiPriority === 'aoe_cluster' && livingEnemies.length >= 2) {
     const aoeSkill = readyActives.find((s) => s.targetType === 'aoe');
     if (aoeSkill) return aoeSkill;
+  }
+
+  // Priority: protect_ally favors shield/heal when someone drops below 70%
+  if (actor.aiPriority === 'protect_ally' && lowestAllyRatio < 0.7) {
+    const defensive = readyActives.find((s) => s.effect === 'shield' || s.effect === 'heal');
+    if (defensive) return defensive;
   }
 
   // Any ready active skill
@@ -340,8 +402,16 @@ export function simulateCombat(params: {
         armorBreakTimer: 0,
         critBuffTimer: 0,
         burnTimer: 0,
-        skillLevel: 1,
-        skills: [],
+        burnTickTimer: 0,
+        burnDamage: 0,
+        skillLevel: Math.max(1, Math.min(5, Math.floor(f.level / 5))),
+        skills: getSkillsForClass(def.hunterClass),
+        passiveBonus: {
+          critDmgBonus: def.hunterClass === 'Assassino' ? 0.15 : 0,
+          energyResonance: def.hunterClass === 'Mago',
+          summonBoost: def.hunterClass === 'Invocador',
+          harmonyAura: def.hunterClass === 'Suporte',
+        },
         enemySkill: {
           name: getSkillsForClass(def.hunterClass)[1]?.name ?? 'Golpe Tático',
           multiplier: 1.45,
@@ -353,8 +423,8 @@ export function simulateCombat(params: {
   } else if (mode === 'world_boss') {
     title = `Chefe Mundial · ${save.worldBoss.name}`;
     const boss = buildEnemyWave(['boss_arconte'], 0, 1.35);
-    boss[0].maxHp = 26000;
-    boss[0].hp = 26000;
+    boss[0].maxHp = WORLD_BOSS_ENCOUNTER_HP;
+    boss[0].hp = WORLD_BOSS_ENCOUNTER_HP;
     waves = [boss];
   } else {
     waves = rift.waves.map((w, idx) => buildEnemyWave(w, idx, 1));
@@ -434,22 +504,60 @@ export function simulateCombat(params: {
       }
     }
 
-    // Tick timers & burn DOT
+    // Tick timers & burn DOT (deals real damage every 1.0s)
     const activeActors = [...livingAllies, ...livingEnemies];
+    const hasSupportHarmony = livingAllies.some((a) => a.passiveBonus.harmonyAura);
     for (const u of activeActors) {
       u.actionTimer -= stepDt;
       if (u.armorBreakTimer > 0) u.armorBreakTimer -= stepDt;
       if (u.critBuffTimer > 0) u.critBuffTimer -= stepDt;
-      if (u.burnTimer > 0) {
-        u.burnTimer -= stepDt;
+      if (u.burnTimer > 0 && u.alive) {
+        u.burnTimer = Math.max(0, u.burnTimer - stepDt);
+        u.burnTickTimer -= stepDt;
+        if (u.burnTickTimer <= 0 && u.burnDamage > 0) {
+          u.burnTickTimer = 1.0;
+          const dotDmg = Math.max(12, Math.round(u.burnDamage));
+          let rem = dotDmg;
+          if (u.shield > 0) {
+            const blk = Math.min(u.shield, rem);
+            u.shield -= blk;
+            rem -= blk;
+          }
+          u.hp = Math.max(0, u.hp - rem);
+          if (u.hp === 0) u.alive = false;
+          if (u.burnSourceId && u.team === 'enemy') {
+            damageByUnit[u.burnSourceId] = (damageByUnit[u.burnSourceId] ?? 0) + dotDmg;
+            totalDamageDealt += dotDmg;
+          }
+          emit({
+            type: 'skill',
+            actorId: u.burnSourceId,
+            actorName: u.burnSourceName ?? 'Queimadura',
+            targetIds: [u.uid],
+            skillName: 'Queimadura Etérea',
+            amount: dotDmg,
+            note: `${u.name} sofreu ${dotDmg} de queimadura`,
+          });
+          if (!u.alive) {
+            emit({
+              type: 'ko',
+              actorId: u.burnSourceId,
+              actorName: u.name,
+              targetIds: [u.uid],
+              note: `${u.name} sucumbiu à queimadura`,
+            });
+          }
+        }
       }
       for (const sid of Object.keys(u.cooldowns)) {
         if (u.cooldowns[sid] > 0) u.cooldowns[sid] = Math.max(0, u.cooldowns[sid] - stepDt);
       }
     }
 
-    // Sort actors ready to act by speed desc
-    const ready = activeActors.filter((u) => u.alive && u.actionTimer <= 0).sort((a, b) => b.spd - a.spd);
+    // Sort actors ready to act by speed desc with stable uid tie-breaker
+    const ready = activeActors
+      .filter((u) => u.alive && u.actionTimer <= 0)
+      .sort((a, b) => b.spd - a.spd || a.uid.localeCompare(b.uid));
 
     for (const actor of ready) {
       if (!actor.alive) continue;
@@ -462,10 +570,11 @@ export function simulateCombat(params: {
 
       if (actor.team === 'ally') {
         const skill = chooseAllyAction(actor, alliesNow, enemiesNow);
+        const harmonyBonus = hasSupportHarmony && !actor.isSummon ? 3 : 0;
         if (skill.kind === 'supreme') {
           actor.energy = 0;
         } else {
-          actor.energy = Math.min(actor.maxEnergy, actor.energy + skill.energyGain);
+          actor.energy = Math.min(actor.maxEnergy, actor.energy + skill.energyGain + harmonyBonus);
         }
         if (skill.cooldown > 0) actor.cooldowns[skill.id] = skill.cooldown;
 
@@ -500,14 +609,15 @@ export function simulateCombat(params: {
         } else if (skill.targetType === 'summon' && allies.filter((a) => a.isSummon && a.alive).length < 2) {
           summonsCount++;
           const summonUid = `summon_${summonsCount}`;
-          const summonHp = Math.round(actor.maxHp * 0.55);
+          const summonMult = actor.passiveBonus.summonBoost ? 1.25 : 1;
+          const summonHp = Math.round(actor.maxHp * 0.55 * summonMult);
           const summonUnit: SimUnit = {
             uid: summonUid,
             defId: 'summon_wraith',
             name: 'Espectro de Éter',
             team: 'ally',
             line: 'front',
-            slotIndex: 0,
+            slotIndex: 4 + summonsCount,
             hunterClass: 'Assassino',
             weaponType: 'daggers',
             accentColor: '#C084FC',
@@ -519,7 +629,7 @@ export function simulateCombat(params: {
             shield: 0,
             energy: 0,
             maxEnergy: 100,
-            atk: Math.round(actor.atk * 0.72),
+            atk: Math.round(actor.atk * 0.72 * summonMult),
             def: Math.round(actor.def * 0.65),
             spd: 118,
             crit: 15,
@@ -530,8 +640,16 @@ export function simulateCombat(params: {
             armorBreakTimer: 0,
             critBuffTimer: 0,
             burnTimer: 0,
+            burnTickTimer: 0,
+            burnDamage: 0,
             skillLevel: 1,
             skills: getSkillsForClass('Assassino').slice(0, 1),
+            passiveBonus: {
+              critDmgBonus: 0,
+              energyResonance: false,
+              summonBoost: false,
+              harmonyAura: false,
+            },
           };
           allies.push(summonUnit);
           emit({
@@ -559,7 +677,13 @@ export function simulateCombat(params: {
             sumDmg += res.damage;
             anyCrit = anyCrit || res.isCrit;
             if (skill.effect === 'armor_break') t.armorBreakTimer = 4.5;
-            if (skill.effect === 'burn') t.burnTimer = 4.0;
+            if (skill.effect === 'burn') {
+              t.burnTimer = 4.0;
+              t.burnTickTimer = 1.0;
+              t.burnDamage = Math.max(t.burnDamage, Math.round(actor.atk * (skill.effectValue ?? 0.22)));
+              t.burnSourceId = actor.uid;
+              t.burnSourceName = actor.name;
+            }
             if (skill.effect === 'crit_buff') actor.critBuffTimer = 4.5;
             if (!t.alive) koList.push(t);
           }
@@ -714,10 +838,12 @@ export function simulateCombat(params: {
   }
 
   return {
+    rulesVersion: RULES_VERSION,
     seed,
     riftId,
     riftName: title,
     mode,
+    opponentId: mode === 'arena' ? arenaOpponent?.id : undefined,
     victory,
     duration: Number(currentTime.toFixed(1)),
     wavesCleared: victory ? waves.length : waveIdx,

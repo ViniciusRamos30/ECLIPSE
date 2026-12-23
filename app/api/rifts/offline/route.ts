@@ -1,42 +1,37 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getRiftById } from '@/src/game/content/data';
-import { calculateOfflineRewards } from '@/src/game/formulas/stats';
+import { newRequestId, toErrorResponse } from '@/src/game/service/errors';
+import { runServerOfflineClaim } from '@/src/game/service/gameService';
+import { runWithIdempotency, sanitizeIdempotencyKey } from '@/src/game/service/idempotency';
+import { validateOfflineRequest } from '@/src/game/validation/schemas';
+import { getAuthorityMode } from '@/src/lib/supabase/config';
 
 export async function POST(req: NextRequest) {
+  const requestId = newRequestId();
   try {
-    const body = (await req.json()) as {
-      lastClaimAt?: number;
-      highestRiftId?: string;
-      trainingLevel?: number;
-    };
+    const body = (await req.json()) as unknown;
+    const input = validateOfflineRequest(body);
+    const idempotencyKey = sanitizeIdempotencyKey(req.headers.get('idempotency-key'));
+    const authority = getAuthorityMode();
 
-    const serverNow = Date.now();
-    const lastClaimAt =
-      typeof body.lastClaimAt === 'number' && Number.isFinite(body.lastClaimAt)
-        ? Math.min(serverNow, Math.max(0, body.lastClaimAt))
-        : serverNow;
-
-    const elapsedSeconds = Math.max(0, Math.floor((serverNow - lastClaimAt) / 1000));
-    const highestRiftId =
-      typeof body.highestRiftId === 'string' && getRiftById(body.highestRiftId)
-        ? body.highestRiftId
-        : 'rift_1';
-    const trainingLevel =
-      typeof body.trainingLevel === 'number' && Number.isFinite(body.trainingLevel)
-        ? Math.max(1, Math.min(20, Math.floor(body.trainingLevel)))
-        : 1;
-
-    const rewards = calculateOfflineRewards({
-      elapsedSeconds,
-      highestRiftId,
-      trainingLevel,
+    const result = await runWithIdempotency({
+      scope: authority,
+      key: idempotencyKey,
+      endpoint: '/api/rifts/offline',
+      payload: input,
+      execute: async () => {
+        const out = runServerOfflineClaim(input);
+        return { status: 200, body: out };
+      },
     });
 
-    return NextResponse.json({
-      serverNow,
-      ...rewards,
+    return NextResponse.json(result.body, {
+      status: result.status,
+      headers: {
+        'X-Request-Id': requestId,
+        'X-Idempotency-Replayed': result.replayed ? '1' : '0',
+      },
     });
-  } catch {
-    return NextResponse.json({ error: 'Falha ao calcular progresso offline.' }, { status: 500 });
+  } catch (err) {
+    return toErrorResponse(err, requestId);
   }
 }

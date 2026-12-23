@@ -8,7 +8,11 @@ import {
   getEquipmentById,
   getHunterById,
 } from '@/src/game/content/data';
-import { computeEquipmentStats, getEnhanceCost } from '@/src/game/formulas/stats';
+import {
+  MAX_EQUIPMENT_LEVEL,
+  computeEquipmentStats,
+  getEnhanceCost,
+} from '@/src/game/formulas/stats';
 import type { EquipmentSlot, GameSaveState } from '@/src/types/game';
 
 interface EquipmentViewProps {
@@ -147,7 +151,8 @@ export function EquipmentView({
             if (!def) return null;
             const rc = RARITY_COLORS[def.rarity];
             const bonus = computeEquipmentStats(item);
-            const enh = getEnhanceCost(item.level);
+            const enh = getEnhanceCost(item.level, save.organization.facilities.forja);
+            const isMaxLvl = item.level >= MAX_EQUIPMENT_LEVEL;
             const equippedByMe = item.equippedBy === selectedUnitId;
 
             return (
@@ -178,13 +183,17 @@ export function EquipmentView({
                 <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-800/70">
                   <button
                     type="button"
-                    disabled={save.resources.gold < enh.gold || save.resources.materials < enh.materials}
+                    disabled={
+                      isMaxLvl ||
+                      save.resources.gold < enh.gold ||
+                      save.resources.materials < enh.materials
+                    }
                     onClick={() => onEnhanceItem(item.uid)}
                     className="px-3 py-1.5 rounded bg-[#141c31] hover:bg-[#1e2a4a] disabled:opacity-45 border border-slate-700 text-xs text-slate-200 flex items-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
                   >
                     <Hammer className="w-3.5 h-3.5 text-amber-300" />
                     <span className="font-mono tabular-nums">
-                      +{enh.gold} Ouro / {enh.materials} Mat.
+                      {isMaxLvl ? `Nv. Máx (${MAX_EQUIPMENT_LEVEL})` : `+${enh.gold} Ouro / ${enh.materials} Mat.`}
                     </span>
                   </button>
 

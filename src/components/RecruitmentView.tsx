@@ -8,7 +8,7 @@ import {
 } from '@/src/game/content/data';
 import { HunterPortrait } from '@/src/components/ClassEmblem';
 import type { GameSaveState } from '@/src/types/game';
-import type { RecruitPullResult } from '@/src/game/formulas/recruit';
+import { RECRUIT_PITY_CONFIG, type RecruitPullResult } from '@/src/game/formulas/recruit';
 
 interface RecruitmentViewProps {
   save: GameSaveState;
@@ -159,6 +159,19 @@ export function RecruitmentView({
               ))}
             </tbody>
           </table>
+          <div className="pt-2 border-t border-slate-800/70 text-[11px] text-slate-400 space-y-1">
+            <div>
+              <span className="text-violet-300 font-medium">10º pull:</span>{' '}
+              Mítico {RECRUIT_PITY_CONFIG.softPityRates.Mítico}% · Lendário {RECRUIT_PITY_CONFIG.softPityRates.Lendário}% · Épico {RECRUIT_PITY_CONFIG.softPityRates.Épico}%
+            </div>
+            <div>
+              <span className="text-amber-300 font-medium">30º pull (reset):</span>{' '}
+              Mítico {RECRUIT_PITY_CONFIG.hardPityRates.Mítico}% · Lendário {RECRUIT_PITY_CONFIG.hardPityRates.Lendário}%
+            </div>
+            <div>
+              Duplicatas concedem +{Math.round(RECRUIT_PITY_CONFIG.sharedFragmentBonusRatio * 100)}% em fragmentos globais.
+            </div>
+          </div>
         </div>
 
         <div className="lg:col-span-7 rounded-lg bg-[#0d1323] border border-slate-800/80 p-5 space-y-3">
@@ -205,6 +218,29 @@ export function RecruitmentView({
           )}
         </div>
       </div>
+
+      {/* Recent Recruitment History */}
+      {save.recruitHistory.length > 0 && (
+        <section className="rounded-lg bg-[#0d1323] border border-slate-800/80 p-5 space-y-3">
+          <h3 className="text-sm font-semibold text-slate-200">
+            Histórico Recente ({save.recruitHistory.length})
+          </h3>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2 max-h-[200px] overflow-y-auto pr-1 text-xs">
+            {save.recruitHistory.slice(0, 18).map((entry) => (
+              <div
+                key={entry.id}
+                className="px-3 py-2 rounded bg-[#080d1a] border border-slate-800/80 flex items-center justify-between gap-2"
+              >
+                <span className="text-slate-100 truncate">{entry.name}</span>
+                <span className="font-mono text-[11px] shrink-0" style={{ color: RARITY_COLORS[entry.rarity].text }}>
+                  {entry.rarity}
+                  {entry.isDuplicate ? ` +${entry.fragmentsGained}f` : ''}
+                </span>
+              </div>
+            ))}
+          </div>
+        </section>
+      )}
     </div>
   );
 }

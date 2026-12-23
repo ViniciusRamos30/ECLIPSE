@@ -1,22 +1,26 @@
 'use client';
 
 import { useEffect } from 'react';
-import { Volume2, VolumeX } from 'lucide-react';
+import { Cloud, Volume2, VolumeX } from 'lucide-react';
 import { ASSETS } from '@/src/game/content/data';
 import { EclipseLogoSvg } from '@/src/components/ClassEmblem';
 
 interface TitleScreenProps {
   hasExistingSave: boolean;
   muted: boolean;
+  cloudDisplayName?: string | null;
   onStart: (mode: 'new' | 'continue') => void;
   onToggleMute: () => void;
+  onOpenAuth?: () => void;
 }
 
 export function TitleScreen({
   hasExistingSave,
   muted,
+  cloudDisplayName,
   onStart,
   onToggleMute,
+  onOpenAuth,
 }: TitleScreenProps) {
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -55,8 +59,21 @@ export function TitleScreen({
         }}
       />
 
-      {/* Minimal top-right sound toggle */}
-      <div className="relative z-10 flex justify-end p-6">
+      {/* Minimal top-right utility controls */}
+      <div className="relative z-10 flex justify-end items-center gap-2 p-6">
+        {onOpenAuth && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.currentTarget.blur();
+              onOpenAuth();
+            }}
+            className="h-10 px-3.5 rounded-md flex items-center gap-2 bg-[#0d1323]/80 border border-slate-700/60 text-xs font-medium text-slate-200 hover:border-amber-400/60 hover:text-amber-300 transition-colors cursor-pointer"
+          >
+            <Cloud className={`w-3.5 h-3.5 ${cloudDisplayName ? 'text-emerald-400' : 'text-amber-300'}`} />
+            <span>{cloudDisplayName ? cloudDisplayName : 'Entrar'}</span>
+          </button>
+        )}
         <button
           type="button"
           onClick={(e) => {

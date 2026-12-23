@@ -30,6 +30,21 @@ export function rollRarity(rng: () => number, pityCounter: number): { rarity: Ra
   return { rarity: 'Comum', isPity: false };
 }
 
+export const RECRUIT_PITY_CONFIG = {
+  softPityInterval: 10,
+  softPityRates: { Mítico: 5, Lendário: 23, Épico: 72 },
+  hardPityPull: 30,
+  hardPityRates: { Mítico: 16, Lendário: 84 },
+  sharedFragmentBonusRatio: 0.25,
+} as const;
+
+export function getRecruitOddsSummary() {
+  return {
+    baseRates: RECRUIT_RATES,
+    pity: RECRUIT_PITY_CONFIG,
+  };
+}
+
 export function executeRecruitmentPulls(params: {
   count: 1 | 10;
   seed: number;
@@ -41,7 +56,7 @@ export function executeRecruitmentPulls(params: {
 } {
   const rng = createRng(params.seed);
   const unlockedSet = new Set(params.unlockedIds);
-  let pity = params.pityCounter;
+  let pity = Math.max(0, Math.min(29, Math.floor(params.pityCounter)));
   const pulls: RecruitPullResult[] = [];
 
   for (let i = 0; i < params.count; i++) {

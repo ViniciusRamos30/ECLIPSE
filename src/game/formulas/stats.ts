@@ -1,6 +1,7 @@
 import {
   RANK_ORDER,
   RARITY_ORDER,
+  RIFTS,
   getEquipmentById,
   getHunterById,
   getRiftById,
@@ -15,8 +16,16 @@ import type {
   UnitProgress,
 } from '@/src/types/game';
 
+export const RULES_VERSION = '1.1.0';
 export const MAX_OFFLINE_SECONDS = 8 * 60 * 60; // 8 hours cap (GDD 7.3)
-export const ENERGY_REGEN_SECONDS = 180; // 1 energy every 3 minutes
+export const ENERGY_REGEN_SECONDS = 180; // 1 energy every 3 minutes (provisional; GDD 1.1 evaluates 360s)
+export const MAX_EQUIPMENT_LEVEL = 20;
+export const MAX_FACILITY_LEVEL = 20;
+export const MAX_HUNTER_LEVEL = 200;
+export const MAX_AWAKENING = 3;
+export const MAX_ASCENSION = 5;
+export const MAX_SKILL_LEVEL = 10;
+export const WORLD_BOSS_ENCOUNTER_HP = 120_000;
 
 export function getRarityMultiplier(rarity: Rarity): number {
   const idx = RARITY_ORDER.indexOf(rarity);
@@ -151,11 +160,66 @@ export function getAscensionCost(ascension: number): { ether: number; fragments:
   };
 }
 
-export function getEnhanceCost(level: number): { gold: number; materials: number } {
+export function getAwakeningCost(awakening: number): { ether: number; fragments: number; gold: number } {
   return {
-    gold: Math.round(75 + level * 60),
-    materials: Math.round(6 + level * 5),
+    ether: Math.round(120 * (awakening + 1)),
+    fragments: Math.round(25 * (awakening + 1)),
+    gold: Math.round(650 * (awakening + 1)),
   };
+}
+
+export function getSkillUpgradeCost(skillLevel: number): { gold: number } {
+  return { gold: Math.round(120 * skillLevel) };
+}
+
+export function getEnhanceCost(level: number, forgeLevel = 1): { gold: number; materials: number } {
+  const discount = Math.max(0.7, 1 - Math.max(0, forgeLevel - 1) * 0.02);
+  return {
+    gold: Math.round((75 + level * 60) * discount),
+    materials: Math.round((6 + level * 5) * discount),
+  };
+}
+
+export function getHighestClearedRiftId(clearedRiftIds: string[], fallback = 'rift_1'): string {
+  if (!Array.isArray(clearedRiftIds) || clearedRiftIds.length === 0) {
+    return getRiftById(fallback)?.id ?? 'rift_1';
+  }
+  let bestIdx = -1;
+  let bestId = getRiftById(fallback)?.id ?? 'rift_1';
+  for (const id of clearedRiftIds) {
+    const idx = RIFTS.findIndex((r) => r.id === id);
+    if (idx > bestIdx) {
+      bestIdx = idx;
+      bestId = RIFTS[idx].id;
+    }
+  }
+  return bestId;
+}
+
+export function computeEnergyRegen(
+  energy: { current: number; max: number; lastUpdatedAt: number },
+  nowMs: number,
+  regenSeconds = ENERGY_REGEN_SECONDS
+): { current: number; max: number; lastUpdatedAt: number; gained: number } {
+  const safeMax = Math.max(60, Math.floor(energy.max));
+  const safeCurrent = Math.max(0, Math.min(safeMax, Math.floor(energy.current)));
+  const lastUpdatedAt = Number.isFinite(energy.lastUpdatedAt)
+    ? Math.min(nowMs, Math.max(0, energy.lastUpdatedAt))
+    : nowMs;
+
+  if (safeCurrent >= safeMax) {
+    return { current: safeCurrent, max: safeMax, lastUpdatedAt: nowMs, gained: 0 };
+  }
+  const elapsedSeconds = Math.max(0, Math.floor((nowMs - lastUpdatedAt) / 1000));
+  const possible = Math.floor(elapsedSeconds / regenSeconds);
+  if (possible <= 0) {
+    return { current: safeCurrent, max: safeMax, lastUpdatedAt, gained: 0 };
+  }
+  const gained = Math.min(safeMax - safeCurrent, possible);
+  const nextCurrent = safeCurrent + gained;
+  const nextUpdatedAt =
+    nextCurrent >= safeMax ? nowMs : lastUpdatedAt + gained * regenSeconds * 1000;
+  return { current: nextCurrent, max: safeMax, lastUpdatedAt: nextUpdatedAt, gained };
 }
 
 export function calculateOfflineRewards(params: {

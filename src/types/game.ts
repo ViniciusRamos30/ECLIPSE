@@ -240,10 +240,12 @@ export interface CombatEvent {
 }
 
 export interface CombatSimulationResult {
+  rulesVersion: string;
   seed: number;
   riftId: string;
   riftName: string;
   mode: 'rift' | 'arena' | 'world_boss';
+  opponentId?: string;
   victory: boolean;
   duration: number;
   wavesCleared: number;
@@ -315,6 +317,7 @@ export interface Resources {
   materials: number;
   fragments: number;
   tickets: number;
+  xpPool?: number;
 }
 
 export interface EnergyState {

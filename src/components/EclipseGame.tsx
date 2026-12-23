@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Cloud,
   Compass,
   Globe2,
   Pause,
@@ -14,7 +15,6 @@ import {
   Zap,
 } from 'lucide-react';
 import {
-  ARENA_OPPONENTS,
   ASSETS,
   RIFTS,
   getEquipmentById,
@@ -23,16 +23,23 @@ import {
 } from '@/src/game/content/data';
 import {
   ENERGY_REGEN_SECONDS,
+  MAX_AWAKENING,
+  MAX_EQUIPMENT_LEVEL,
+  MAX_FACILITY_LEVEL,
+  MAX_HUNTER_LEVEL,
+  MAX_SKILL_LEVEL,
+  computeEnergyRegen,
   computeSquadPower,
   formatCompactNumber,
   getAscensionCost,
+  getAwakeningCost,
   getEnhanceCost,
+  getHighestClearedRiftId,
   getLevelUpCost,
   getNextRank,
-  calculateOfflineRewards,
+  getSkillUpgradeCost,
 } from '@/src/game/formulas/stats';
-import { executeRecruitmentPulls, type RecruitPullResult } from '@/src/game/formulas/recruit';
-import { simulateCombat } from '@/src/game/simulation/engine';
+import type { RecruitPullResult } from '@/src/game/formulas/recruit';
 import {
   clearSaveState,
   createInitialSaveState,
@@ -49,6 +56,9 @@ import { EquipmentView } from '@/src/components/EquipmentView';
 import { RecruitmentView } from '@/src/components/RecruitmentView';
 import { HubView } from '@/src/components/HubView';
 import { OutcomeModal } from '@/src/components/OutcomeModal';
+import { AuthModal } from '@/src/components/AuthModal';
+import { getSupabaseBrowserClient } from '@/src/lib/supabase/client';
+import type { CloudProfile } from '@/src/game/service/cloudRepository';
 import type {
   AIPriority,
   CombatSimulationResult,
@@ -82,14 +92,97 @@ export function EclipseGame() {
   const [lastPulls, setLastPulls] = useState<RecruitPullResult[]>([]);
   const [claimingOffline, setClaimingOffline] = useState(false);
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
+  const [showAuthModal, setShowAuthModal] = useState(false);
+  const [cloudProfile, setCloudProfile] = useState<CloudProfile | null>(null);
+  const [authSyncing, setAuthSyncing] = useState(false);
+  const [schemaNotReady, setSchemaNotReady] = useState(false);
 
   const noticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const accessTokenRef = useRef<string | null>(null);
 
   const showNotice = useCallback((msg: string) => {
     setNotice(msg);
     if (noticeTimerRef.current) clearTimeout(noticeTimerRef.current);
-    noticeTimerRef.current = setTimeout(() => setNotice(null), 3200);
+    noticeTimerRef.current = setTimeout(() => setNotice(null), 3600);
   }, []);
+
+  const authHeaders = useCallback((extra?: Record<string, string>): Record<string, string> => {
+    const headers: Record<string, string> = { ...extra };
+    if (accessTokenRef.current) {
+      headers.Authorization = `Bearer ${accessTokenRef.current}`;
+    }
+    return headers;
+  }, []);
+
+  const syncCloudSession = useCallback(
+    async (token: string, silent = false) => {
+      accessTokenRef.current = token;
+      setAuthSyncing(true);
+      try {
+        const res = await fetch('/api/state/bootstrap', {
+          method: 'GET',
+          headers: { Authorization: `Bearer ${token}` },
+          cache: 'no-store',
+        });
+        const data = (await res.json()) as {
+          profile?: CloudProfile;
+          save?: GameSaveState;
+          error?: { code?: string; message?: string };
+        };
+        if (res.status === 503 && data.error?.code === 'SCHEMA_NOT_READY') {
+          setSchemaNotReady(true);
+          if (!silent) {
+            showNotice('Execute os arquivos SQL 0001..0004 no Supabase para ativar o progresso na nuvem.');
+          }
+          return;
+        }
+        if (!res.ok || !data.save || !data.profile) {
+          if (!silent) {
+            showNotice(data.error?.message ?? 'Não foi possível sincronizar sua conta na nuvem.');
+          }
+          return;
+        }
+        setSchemaNotReady(false);
+        setCloudProfile(data.profile);
+        setSave((prev) => ({
+          ...data.save!,
+          muted: prev.muted,
+          playbackSpeed: prev.playbackSpeed,
+        }));
+        setHasExistingSave(true);
+        setSimulation(null);
+        if (!data.save.protagonist.created) {
+          setShowCreation(true);
+        }
+        if (!silent) {
+          showNotice(`Conta sincronizada: ${data.profile.displayName}`);
+        }
+      } catch {
+        if (!silent) {
+          showNotice('Falha de conexão ao sincronizar conta.');
+        }
+      } finally {
+        setAuthSyncing(false);
+      }
+    },
+    [showNotice]
+  );
+
+  const handleSignedOut = useCallback(() => {
+    accessTokenRef.current = null;
+    setCloudProfile(null);
+    setSchemaNotReady(false);
+    const localSave = loadSaveState();
+    if (localSave) {
+      setSave(localSave);
+      setHasExistingSave(true);
+    } else {
+      setSave(createInitialSaveState());
+      setHasExistingSave(false);
+    }
+    setSimulation(null);
+    showNotice('Sessão encerrada. Modo local ativo.');
+  }, [showNotice]);
 
   // Load save on client mount & check ?autostart=1
   useEffect(() => {
@@ -121,12 +214,47 @@ export function EclipseGame() {
     document.body.dataset.state = screen;
   }, [screen]);
 
-  // Persist save state cleanly on updates
+  // Restore existing Supabase session once hydrated (never forces login)
   useEffect(() => {
     if (!hydrated) return;
-    persistSaveState(save);
+    let active = true;
+    let unsubscribe: (() => void) | null = null;
+
+    void (async () => {
+      const client = await getSupabaseBrowserClient();
+      if (!client || !active) return;
+
+      const { data } = await client.auth.getSession();
+      if (active && data.session?.access_token) {
+        await syncCloudSession(data.session.access_token, true);
+      }
+
+      const sub = client.auth.onAuthStateChange((event, session) => {
+        if (!active) return;
+        if (event === 'TOKEN_REFRESHED' && session?.access_token) {
+          accessTokenRef.current = session.access_token;
+        } else if (event === 'SIGNED_OUT') {
+          accessTokenRef.current = null;
+          setCloudProfile(null);
+        }
+      });
+      unsubscribe = () => sub.data.subscription.unsubscribe();
+    })();
+
+    return () => {
+      active = false;
+      if (unsubscribe) unsubscribe();
+    };
+  }, [hydrated, syncCloudSession]);
+
+  // Persist local guest save state cleanly on updates
+  useEffect(() => {
+    if (!hydrated) return;
+    if (!cloudProfile) {
+      persistSaveState(save);
+    }
     sound.setMuted(save.muted);
-  }, [save, hydrated]);
+  }, [save, hydrated, cloudProfile]);
 
   // Periodic timer for energy regen & offline elapsed clock
   useEffect(() => {
@@ -134,15 +262,14 @@ export function EclipseGame() {
       const now = Date.now();
       setNowTick(now);
       setSave((prev) => {
-        const elapsed = Math.floor((now - prev.energy.lastUpdatedAt) / 1000);
-        if (elapsed >= ENERGY_REGEN_SECONDS && prev.energy.current < prev.energy.max) {
-          const gained = Math.floor(elapsed / ENERGY_REGEN_SECONDS);
+        const nextEnergy = computeEnergyRegen(prev.energy, now, ENERGY_REGEN_SECONDS);
+        if (nextEnergy.gained > 0) {
           return {
             ...prev,
             energy: {
-              ...prev.energy,
-              current: Math.min(prev.energy.max, prev.energy.current + gained),
-              lastUpdatedAt: prev.energy.lastUpdatedAt + gained * ENERGY_REGEN_SECONDS * 1000,
+              current: nextEnergy.current,
+              max: nextEnergy.max,
+              lastUpdatedAt: nextEnergy.lastUpdatedAt,
             },
           };
         }
@@ -152,6 +279,22 @@ export function EclipseGame() {
     return () => clearInterval(id);
   }, []);
 
+  const makeIdempotencyKey = useCallback((prefix: string) => {
+    const rand = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `${Date.now()}_${Math.floor(Math.random() * 1_000_000)}`;
+    return `${prefix}_${rand}`;
+  }, []);
+
+  const appendEvolutionLog = useCallback((prev: GameSaveState, text: string) => {
+    const entry = {
+      id: `log_${Date.now()}_${Math.floor(Math.random() * 1000)}`,
+      text,
+      timestamp: Date.now(),
+    };
+    return [entry, ...prev.evolutionLog].slice(0, 40);
+  }, []);
+
   const launchSimulation = useCallback(
     async (params: {
       stateSnapshot: GameSaveState;
@@ -159,41 +302,35 @@ export function EclipseGame() {
       mode?: 'rift' | 'arena' | 'world_boss';
       opponentId?: string;
     }) => {
-      const seed = Math.floor(Date.now() % 1_000_000) + Math.floor(Math.random() * 1000);
+      const mode = params.mode ?? 'rift';
       try {
-        const res = await fetch('/api/combat/simulate', {
+        const res = await fetch('/api/combat/start', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: authHeaders({
+            'Content-Type': 'application/json',
+            'Idempotency-Key': makeIdempotencyKey('combat'),
+          }),
           body: JSON.stringify({
             save: params.stateSnapshot,
             riftId: params.riftId,
-            seed,
-            mode: params.mode ?? 'rift',
+            mode,
             opponentId: params.opponentId,
           }),
         });
-        if (res.ok) {
-          const data = (await res.json()) as CombatSimulationResult;
-          setSimulation(data);
+        const data = (await res.json()) as {
+          simulation?: CombatSimulationResult;
+          error?: { message?: string };
+        };
+        if (res.ok && data.simulation) {
+          setSimulation(data.simulation);
           return;
         }
+        showNotice(data.error?.message ?? 'Não foi possível iniciar o combate.');
       } catch {
-        // Fallback to local deterministic engine if route is unreachable
+        showNotice('Falha de conexão com o servidor de combate. Tente novamente.');
       }
-      const opp =
-        params.mode === 'arena'
-          ? ARENA_OPPONENTS.find((o) => o.id === params.opponentId) ?? ARENA_OPPONENTS[0]
-          : undefined;
-      const local = simulateCombat({
-        save: params.stateSnapshot,
-        riftId: params.riftId,
-        seed,
-        mode: params.mode ?? 'rift',
-        arenaOpponent: opp,
-      });
-      setSimulation(local);
     },
-    []
+    [authHeaders, makeIdempotencyKey, showNotice]
   );
 
   // Start initial battle when entering playing state
@@ -209,8 +346,8 @@ export function EclipseGame() {
   // Global keyboard shortcuts during play
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (screen === 'title' || showCreation) return;
-      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) return;
+      if (screen === 'title' || showCreation || showAuthModal) return;
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement || e.target instanceof HTMLTextAreaElement) return;
       const k = e.key.toLowerCase();
       if (k === 'escape' || k === 'p') {
         e.preventDefault();
@@ -228,7 +365,7 @@ export function EclipseGame() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [screen, showCreation, outcome]);
+  }, [screen, showCreation, showAuthModal, outcome]);
 
   const squadPower = useMemo(() => computeSquadPower(save), [save]);
   const activeRift = getRiftById(save.activeRiftId) ?? RIFTS[0];
@@ -259,11 +396,41 @@ export function EclipseGame() {
   );
 
   const handleConfirmCreation = useCallback(
-    (config: ProtagonistConfig) => {
+    async (config: ProtagonistConfig) => {
+      let finalConfig = config;
+      if (accessTokenRef.current && cloudProfile && !schemaNotReady) {
+        try {
+          const res = await fetch('/api/protagonist/create', {
+            method: 'POST',
+            headers: authHeaders({ 'Content-Type': 'application/json' }),
+            body: JSON.stringify({
+              name: config.name,
+              primaryClass: config.primaryClass,
+              hairStyle: config.hairStyle,
+              cloakAccent: config.cloakAccent,
+            }),
+          });
+          const data = (await res.json()) as {
+            protagonist?: ProtagonistConfig;
+            error?: { message?: string };
+          };
+          if (!res.ok && res.status !== 409) {
+            showNotice(data.error?.message ?? 'Não foi possível salvar o protagonista na nuvem.');
+            return;
+          }
+          if (data.protagonist) {
+            finalConfig = data.protagonist;
+          }
+        } catch {
+          showNotice('Falha de conexão ao salvar o protagonista.');
+          return;
+        }
+      }
+
       sound.playSummon();
       const updated: GameSaveState = {
         ...save,
-        protagonist: config,
+        protagonist: finalConfig,
       };
       setSave(updated);
       setHasExistingSave(true);
@@ -271,7 +438,7 @@ export function EclipseGame() {
       setTab('battle');
       void launchSimulation({ stateSnapshot: updated, riftId: updated.activeRiftId });
     },
-    [save, launchSimulation]
+    [save, cloudProfile, schemaNotReady, authHeaders, launchSimulation, showNotice]
   );
 
   const applyOrgRep = (org: GameSaveState['organization'], addRep: number) => {
@@ -328,29 +495,38 @@ export function EclipseGame() {
           gold: prev.resources.gold + sim.rewards.gold,
           ether: prev.resources.ether + sim.rewards.ether,
           materials: prev.resources.materials + sim.rewards.materials,
+          xpPool: (prev.resources.xpPool ?? 0) + sim.rewards.xp,
         },
         organization: applyOrgRep(prev.organization, sim.rewards.reputation),
         inventory: nextInventory,
         clearedRiftIds: Array.from(clearedSet),
         arenaRating:
           sim.mode === 'arena'
-            ? prev.arenaRating + (sim.victory ? 28 : -8)
+            ? Math.max(0, prev.arenaRating + (sim.victory ? 28 : -8))
             : prev.arenaRating,
         arenaWins:
           sim.mode === 'arena' && sim.victory ? prev.arenaWins + 1 : prev.arenaWins,
         guild: { ...prev.guild, missions },
         worldBoss: wb,
+        evolutionLog:
+          sim.mode === 'rift' && sim.victory && !prev.clearedRiftIds.includes(sim.riftId)
+            ? appendEvolutionLog(prev, `Fenda concluída: ${sim.riftName}`)
+            : prev.evolutionLog,
       };
     });
 
     setOutcome(sim);
     setScreen('gameover');
-  }, []);
+  }, [appendEvolutionLog]);
 
   const handleEnterRift = useCallback(
     (riftId: string) => {
       const rift = getRiftById(riftId);
       if (!rift) return;
+      if (rift.unlockAfterRiftId && !save.clearedRiftIds.includes(rift.unlockAfterRiftId)) {
+        showNotice('Conclua a Fenda anterior para desbloquear este desafio.');
+        return;
+      }
       if (save.energy.current < rift.energyCost) {
         showNotice('Energia insuficiente para esta Fenda.');
         return;
@@ -373,63 +549,55 @@ export function EclipseGame() {
   const handleClaimOffline = useCallback(async () => {
     setClaimingOffline(true);
     sound.playHeal();
-    const highestRiftId = save.clearedRiftIds[save.clearedRiftIds.length - 1] ?? save.activeRiftId;
+    const highestRiftId = getHighestClearedRiftId(save.clearedRiftIds, save.activeRiftId);
     try {
-      const res = await fetch('/api/rifts/offline', {
+      const res = await fetch('/api/rifts/offline/claim', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: authHeaders({
+          'Content-Type': 'application/json',
+          'Idempotency-Key': makeIdempotencyKey('offline'),
+        }),
         body: JSON.stringify({
           lastClaimAt: save.lastOfflineClaimAt,
           highestRiftId,
+          clearedRiftIds: save.clearedRiftIds,
           trainingLevel: save.organization.facilities.treino,
         }),
       });
-      if (res.ok) {
-        const data = (await res.json()) as {
-          serverNow: number;
-          gold: number;
-          ether: number;
-          materials: number;
-          xp: number;
-        };
+      const data = (await res.json()) as {
+        serverNow?: number;
+        gold?: number;
+        ether?: number;
+        materials?: number;
+        xp?: number;
+        error?: { message?: string };
+      };
+      if (res.ok && typeof data.serverNow === 'number') {
+        const gold = data.gold ?? 0;
+        const ether = data.ether ?? 0;
+        const materials = data.materials ?? 0;
+        const xp = data.xp ?? 0;
         setSave((prev) => ({
           ...prev,
           resources: {
             ...prev.resources,
-            gold: prev.resources.gold + data.gold,
-            ether: prev.resources.ether + data.ether,
-            materials: prev.resources.materials + data.materials,
+            gold: prev.resources.gold + gold,
+            ether: prev.resources.ether + ether,
+            materials: prev.resources.materials + materials,
+            xpPool: (prev.resources.xpPool ?? 0) + xp,
           },
-          lastOfflineClaimAt: data.serverNow,
+          lastOfflineClaimAt: data.serverNow!,
         }));
         setNowTick(data.serverNow);
-        showNotice(`Offline resgatado: +${data.gold} Ouro · +${data.ether} Éter · +${data.materials} Materiais`);
-        setClaimingOffline(false);
-        return;
+        showNotice(`Offline resgatado: +${gold} Ouro · +${ether} Éter · +${materials} Mat. · +${xp} XP`);
+      } else {
+        showNotice(data.error?.message ?? 'Não foi possível resgatar o progresso offline.');
       }
     } catch {
-      // Fallback
+      showNotice('Falha de conexão ao resgatar progresso offline.');
     }
-    const calc = calculateOfflineRewards({
-      elapsedSeconds: offlinePendingSeconds,
-      highestRiftId,
-      trainingLevel: save.organization.facilities.treino,
-    });
-    const now = Date.now();
-    setSave((prev) => ({
-      ...prev,
-      resources: {
-        ...prev.resources,
-        gold: prev.resources.gold + calc.gold,
-        ether: prev.resources.ether + calc.ether,
-        materials: prev.resources.materials + calc.materials,
-      },
-      lastOfflineClaimAt: now,
-    }));
-    setNowTick(now);
-    showNotice(`Offline resgatado: +${calc.gold} Ouro · +${calc.ether} Éter`);
     setClaimingOffline(false);
-  }, [save, offlinePendingSeconds, showNotice]);
+  }, [save, authHeaders, makeIdempotencyKey, showNotice]);
 
   // Squad handlers
   const handleAssignUnit = (slotIndex: number, unitId: string) => {
@@ -461,7 +629,7 @@ export function EclipseGame() {
 
   const handleLevelUp = (unitId: string) => {
     const prog = save.units[unitId];
-    if (!prog) return;
+    if (!prog || !prog.unlocked || prog.level >= MAX_HUNTER_LEVEL) return;
     const cost = getLevelUpCost(prog.level);
     if (save.resources.gold < cost.gold) return;
     sound.playClick();
@@ -477,7 +645,7 @@ export function EclipseGame() {
 
   const handleAscend = (unitId: string) => {
     const prog = save.units[unitId];
-    if (!prog) return;
+    if (!prog || !prog.unlocked) return;
     const nextRank = getNextRank(prog.rank);
     if (!nextRank) return;
     const cost = getAscensionCost(prog.ascension);
@@ -510,15 +678,55 @@ export function EclipseGame() {
             fragments: u.fragments - fromUnit,
           },
         },
+        evolutionLog: appendEvolutionLog(prev, `${unitId === 'protagonist' ? prev.protagonist.name : unitId} ascendeu para Rank ${nextRank}`),
       };
     });
     showNotice(`Ascensão concluída · Novo Rank ${nextRank}!`);
   };
 
+  const handleAwaken = (unitId: string) => {
+    const prog = save.units[unitId];
+    if (!prog || !prog.unlocked || prog.awakening >= MAX_AWAKENING) return;
+    const cost = getAwakeningCost(prog.awakening);
+    if (
+      save.resources.ether < cost.ether ||
+      save.resources.gold < cost.gold ||
+      save.resources.fragments + prog.fragments < cost.fragments
+    ) {
+      return;
+    }
+    sound.playSupreme();
+    const nextAwakening = prog.awakening + 1;
+    setSave((prev) => {
+      const u = prev.units[unitId];
+      const fromUnit = Math.min(u.fragments, cost.fragments);
+      const fromShared = cost.fragments - fromUnit;
+      return {
+        ...prev,
+        resources: {
+          ...prev.resources,
+          gold: prev.resources.gold - cost.gold,
+          ether: prev.resources.ether - cost.ether,
+          fragments: prev.resources.fragments - fromShared,
+        },
+        units: {
+          ...prev.units,
+          [unitId]: {
+            ...u,
+            awakening: nextAwakening,
+            fragments: u.fragments - fromUnit,
+          },
+        },
+        evolutionLog: appendEvolutionLog(prev, `${unitId === 'protagonist' ? prev.protagonist.name : unitId} despertou para ★${nextAwakening}`),
+      };
+    });
+    showNotice(`Despertar concluído · Nível ★${nextAwakening}!`);
+  };
+
   const handleSkillUpgrade = (unitId: string) => {
     const prog = save.units[unitId];
-    if (!prog || prog.skillLevel >= 10) return;
-    const cost = 120 * prog.skillLevel;
+    if (!prog || !prog.unlocked || prog.skillLevel >= MAX_SKILL_LEVEL) return;
+    const cost = getSkillUpgradeCost(prog.skillLevel).gold;
     if (save.resources.gold < cost) return;
     sound.playSkill();
     setSave((prev) => ({
@@ -555,6 +763,7 @@ export function EclipseGame() {
         primaryClass: cls,
         unlockedClasses: [...prev.protagonist.unlockedClasses, cls],
       },
+      evolutionLog: appendEvolutionLog(prev, `Especialização desbloqueada: ${cls}`),
     }));
     showNotice(`Especialização desbloqueada: ${cls}!`);
   };
@@ -573,13 +782,14 @@ export function EclipseGame() {
           fragments: prev.units[hunterId].fragments - 30,
         },
       },
+      evolutionLog: appendEvolutionLog(prev, `Caçador desbloqueado por fragmentos: ${hunterId}`),
     }));
     showNotice('Caçador recrutado por fragmentos!');
   };
 
   const handleEquipItem = (unitId: string, itemUid: string) => {
     const item = save.inventory.find((i) => i.uid === itemUid);
-    if (!item) return;
+    if (!item || !save.units[unitId]?.unlocked) return;
     const def = getEquipmentById(item.defId);
     if (!def) return;
     sound.playClick();
@@ -609,8 +819,8 @@ export function EclipseGame() {
 
   const handleEnhanceItem = (itemUid: string) => {
     const item = save.inventory.find((i) => i.uid === itemUid);
-    if (!item) return;
-    const cost = getEnhanceCost(item.level);
+    if (!item || item.level >= MAX_EQUIPMENT_LEVEL) return;
+    const cost = getEnhanceCost(item.level, save.organization.facilities.forja);
     if (save.resources.gold < cost.gold || save.resources.materials < cost.materials) return;
     sound.playClick();
     setSave((prev) => ({
@@ -626,7 +836,7 @@ export function EclipseGame() {
     }));
   };
 
-  const handleRecruit = (count: 1 | 10) => {
+  const handleRecruit = async (count: 1 | 10) => {
     const etherCost = count === 1 ? 120 : 1080;
     const useTickets = save.resources.tickets >= count;
     if (!useTickets && save.resources.ether < etherCost) return;
@@ -635,46 +845,80 @@ export function EclipseGame() {
       .filter((u) => u.unlocked)
       .map((u) => u.unitId);
 
-    const { pulls, nextPityCounter } = executeRecruitmentPulls({
-      count,
-      seed: Math.floor(Date.now() % 1_000_000) + save.totalSummons * 17,
-      pityCounter: save.pityCounter,
-      unlockedIds,
-    });
-
-    sound.playSummon();
-    setLastPulls(pulls);
-
-    setSave((prev) => {
-      const nextUnits = { ...prev.units };
-      let sharedFragments = prev.resources.fragments;
-      for (const p of pulls) {
-        const cur = nextUnits[p.hunter.id];
-        if (!cur) continue;
-        if (p.isDuplicate) {
-          nextUnits[p.hunter.id] = { ...cur, fragments: cur.fragments + p.fragmentsGained };
-          sharedFragments += Math.round(p.fragmentsGained * 0.25);
-        } else {
-          nextUnits[p.hunter.id] = { ...cur, unlocked: true };
-        }
-      }
-      return {
-        ...prev,
-        resources: {
-          ...prev.resources,
-          tickets: useTickets ? prev.resources.tickets - count : prev.resources.tickets,
-          ether: useTickets ? prev.resources.ether : prev.resources.ether - etherCost,
-          fragments: sharedFragments,
-        },
-        units: nextUnits,
-        pityCounter: nextPityCounter,
-        totalSummons: prev.totalSummons + count,
+    try {
+      const res = await fetch('/api/recruitment/pull', {
+        method: 'POST',
+        headers: authHeaders({
+          'Content-Type': 'application/json',
+          'Idempotency-Key': makeIdempotencyKey('recruit'),
+        }),
+        body: JSON.stringify({
+          count,
+          pityCounter: save.pityCounter,
+          unlockedIds,
+        }),
+      });
+      const data = (await res.json()) as {
+        pulls?: RecruitPullResult[];
+        nextPityCounter?: number;
+        bonusSharedFragments?: number;
+        error?: { message?: string };
       };
-    });
+      if (!res.ok || !data.pulls || typeof data.nextPityCounter !== 'number') {
+        showNotice(data.error?.message ?? 'Falha ao executar recrutamento.');
+        return;
+      }
+
+      const pulls = data.pulls;
+      const nextPityCounter = data.nextPityCounter;
+      const bonusShared = data.bonusSharedFragments ?? 0;
+
+      sound.playSummon();
+      setLastPulls(pulls);
+
+      setSave((prev) => {
+        const nextUnits = { ...prev.units };
+        const now = Date.now();
+        const newHistory = pulls.map((p, idx) => ({
+          id: `pull_${now}_${idx}`,
+          hunterId: p.hunter.id,
+          name: p.hunter.name,
+          rarity: p.hunter.rarity,
+          isDuplicate: p.isDuplicate,
+          fragmentsGained: p.fragmentsGained,
+          timestamp: now,
+        }));
+        for (const p of pulls) {
+          const cur = nextUnits[p.hunter.id];
+          if (!cur) continue;
+          if (p.isDuplicate) {
+            nextUnits[p.hunter.id] = { ...cur, fragments: cur.fragments + p.fragmentsGained };
+          } else {
+            nextUnits[p.hunter.id] = { ...cur, unlocked: true };
+          }
+        }
+        return {
+          ...prev,
+          resources: {
+            ...prev.resources,
+            tickets: useTickets ? prev.resources.tickets - count : prev.resources.tickets,
+            ether: useTickets ? prev.resources.ether : prev.resources.ether - etherCost,
+            fragments: prev.resources.fragments + bonusShared,
+          },
+          units: nextUnits,
+          pityCounter: nextPityCounter,
+          totalSummons: prev.totalSummons + count,
+          recruitHistory: [...newHistory, ...prev.recruitHistory].slice(0, 60),
+        };
+      });
+    } catch {
+      showNotice('Falha de conexão com o serviço de recrutamento.');
+    }
   };
 
   const handleUpgradeFacility = (key: 'treino' | 'forja' | 'arquivo') => {
     const lvl = save.organization.facilities[key];
+    if (lvl >= MAX_FACILITY_LEVEL) return;
     const cost = 350 * lvl;
     if (save.resources.gold < cost) return;
     sound.playClick();
@@ -689,6 +933,7 @@ export function EclipseGame() {
         key === 'arquivo'
           ? { ...prev.energy, max: prev.energy.max + 10, current: prev.energy.current + 10 }
           : prev.energy,
+      evolutionLog: appendEvolutionLog(prev, `Instalação ${key} elevada ao Nv. ${lvl + 1}`),
     }));
     showNotice('Instalação aprimorada!');
   };
@@ -767,12 +1012,26 @@ export function EclipseGame() {
 
   if (screen === 'title') {
     return (
-      <TitleScreen
-        hasExistingSave={hasExistingSave}
-        muted={save.muted}
-        onStart={handleStartFromTitle}
-        onToggleMute={() => setSave((prev) => ({ ...prev, muted: !prev.muted }))}
-      />
+      <>
+        <TitleScreen
+          hasExistingSave={hasExistingSave}
+          muted={save.muted}
+          cloudDisplayName={cloudProfile?.displayName ?? null}
+          onStart={handleStartFromTitle}
+          onToggleMute={() => setSave((prev) => ({ ...prev, muted: !prev.muted }))}
+          onOpenAuth={() => setShowAuthModal(true)}
+        />
+        {showAuthModal && (
+          <AuthModal
+            profile={cloudProfile}
+            schemaNotReady={schemaNotReady}
+            syncing={authSyncing}
+            onClose={() => setShowAuthModal(false)}
+            onSyncSession={(token) => syncCloudSession(token, false)}
+            onSignedOut={handleSignedOut}
+          />
+        )}
+      </>
     );
   }
 
@@ -823,6 +1082,19 @@ export function EclipseGame() {
             tabIndex={-1}
             onClick={(e) => {
               e.currentTarget.blur();
+              setShowAuthModal(true);
+            }}
+            aria-label={cloudProfile ? 'Gerenciar conta na nuvem' : 'Entrar ou criar conta'}
+            className="h-8 px-2.5 rounded-md bg-[#11182c] border border-slate-700/70 flex items-center gap-1.5 text-[11px] font-medium text-slate-200 hover:border-amber-400/50 hover:text-amber-300 cursor-pointer whitespace-nowrap"
+          >
+            <Cloud className={`w-3.5 h-3.5 shrink-0 ${cloudProfile ? 'text-emerald-400' : 'text-amber-300'}`} />
+            <span className="hidden sm:inline">{cloudProfile ? 'Nuvem' : 'Entrar'}</span>
+          </button>
+          <button
+            type="button"
+            tabIndex={-1}
+            onClick={(e) => {
+              e.currentTarget.blur();
               setSave((prev) => ({ ...prev, muted: !prev.muted }));
             }}
             aria-label={save.muted ? 'Ativar som' : 'Silenciar som'}
@@ -861,7 +1133,7 @@ export function EclipseGame() {
               simulation={simulation}
               arenaBg={arenaBg}
               playbackSpeed={save.playbackSpeed}
-              isGlobalPaused={screen !== 'playing' || showCreation}
+              isGlobalPaused={screen !== 'playing' || showCreation || showAuthModal}
               onSpeedChange={(s) => setSave((prev) => ({ ...prev, playbackSpeed: s }))}
               onReplayComplete={handleReplayComplete}
               onRestartBattle={() => {
@@ -929,6 +1201,7 @@ export function EclipseGame() {
             onChangeAiPriority={handleChangeAiPriority}
             onLevelUp={handleLevelUp}
             onAscend={handleAscend}
+            onAwaken={handleAwaken}
             onSkillUpgrade={handleSkillUpgrade}
             onSwitchProtagonistClass={handleSwitchProtagonistClass}
             onUnlockByFragments={handleUnlockByFragments}
@@ -947,7 +1220,7 @@ export function EclipseGame() {
           <RecruitmentView
             save={save}
             lastPulls={lastPulls}
-            onRecruit={handleRecruit}
+            onRecruit={(c) => void handleRecruit(c)}
             onUnlockByFragments={handleUnlockByFragments}
           />
         )}
@@ -1001,7 +1274,19 @@ export function EclipseGame() {
 
       {/* Protagonist Creation Modal */}
       {showCreation && (
-        <CreationModal initial={save.protagonist} onConfirm={handleConfirmCreation} />
+        <CreationModal initial={save.protagonist} onConfirm={(cfg) => void handleConfirmCreation(cfg)} />
+      )}
+
+      {/* Supabase Cloud Auth Modal */}
+      {showAuthModal && (
+        <AuthModal
+          profile={cloudProfile}
+          schemaNotReady={schemaNotReady}
+          syncing={authSyncing}
+          onClose={() => setShowAuthModal(false)}
+          onSyncSession={(token) => syncCloudSession(token, false)}
+          onSignedOut={handleSignedOut}
+        />
       )}
 
       {/* Pause Modal */}
@@ -1039,6 +1324,7 @@ export function EclipseGame() {
               stateSnapshot: save,
               riftId: save.activeRiftId,
               mode: outcome.mode,
+              opponentId: outcome.opponentId,
             });
           }}
           onNextRift={() => {

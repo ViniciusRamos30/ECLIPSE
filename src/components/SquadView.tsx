@@ -11,12 +11,17 @@ import {
   getSkillsForClass,
 } from '@/src/game/content/data';
 import {
+  MAX_AWAKENING,
+  MAX_HUNTER_LEVEL,
+  MAX_SKILL_LEVEL,
   computePowerFromStats,
   computeUnitStats,
   formatCompactNumber,
   getAscensionCost,
+  getAwakeningCost,
   getLevelUpCost,
   getNextRank,
+  getSkillUpgradeCost,
 } from '@/src/game/formulas/stats';
 import { ClassIcon, HunterPortrait } from '@/src/components/ClassEmblem';
 import type {
@@ -31,6 +36,7 @@ interface SquadViewProps {
   onChangeAiPriority: (unitId: string, priority: AIPriority) => void;
   onLevelUp: (unitId: string) => void;
   onAscend: (unitId: string) => void;
+  onAwaken: (unitId: string) => void;
   onSkillUpgrade: (unitId: string) => void;
   onSwitchProtagonistClass: (cls: HunterClass) => void;
   onUnlockByFragments: (hunterId: string) => void;
@@ -50,6 +56,7 @@ export function SquadView({
   onChangeAiPriority,
   onLevelUp,
   onAscend,
+  onAwaken,
   onSkillUpgrade,
   onSwitchProtagonistClass,
   onUnlockByFragments,
@@ -97,7 +104,8 @@ export function SquadView({
   const selectedPower = selectedStats && selectedProg ? computePowerFromStats(selectedStats, selectedProg.skillLevel) : 0;
   const lvlCost = selectedProg ? getLevelUpCost(selectedProg.level) : { gold: 0, xp: 0 };
   const ascCost = selectedProg ? getAscensionCost(selectedProg.ascension) : { ether: 0, fragments: 0, gold: 0 };
-  const skillCost = selectedProg ? 120 * selectedProg.skillLevel : 120;
+  const awkCost = selectedProg ? getAwakeningCost(selectedProg.awakening) : { ether: 0, fragments: 0, gold: 0 };
+  const skillCost = selectedProg ? getSkillUpgradeCost(selectedProg.skillLevel).gold : 120;
   const nextRank = selectedProg ? getNextRank(selectedProg.rank) : null;
   const skills = getSkillsForClass(selectedMeta.hunterClass);
 
@@ -337,6 +345,7 @@ export function SquadView({
                 <div className="pt-1 font-mono tabular-nums text-xs text-amber-300 font-semibold">
                   Poder: {formatCompactNumber(selectedPower)}
                   {selectedProg.ascension > 0 && ` · Ascensão +${selectedProg.ascension}`}
+                  {selectedProg.awakening > 0 && ` · Despertar ★${selectedProg.awakening}`}
                 </div>
               </div>
             </div>
@@ -355,24 +364,42 @@ export function SquadView({
               <>
                 {/* Assign & Evolution Actions */}
                 <div className="space-y-2.5">
+                  <button
+                    type="button"
+                    onClick={() => onAssignUnit(selectedSlot, selectedUnitId)}
+                    className="w-full px-3 py-2 rounded-md bg-[#16203a] hover:bg-[#1f2d52] border border-slate-700 text-xs font-medium text-slate-100 flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    <UserCheck className="w-3.5 h-3.5 text-amber-300" />
+                    <span>Colocar no Slot #{selectedSlot + 1}</span>
+                  </button>
+
                   <div className="grid grid-cols-2 gap-2">
                     <button
                       type="button"
-                      onClick={() => onAssignUnit(selectedSlot, selectedUnitId)}
-                      className="px-3 py-2 rounded-md bg-[#16203a] hover:bg-[#1f2d52] border border-slate-700 text-xs font-medium text-slate-100 flex items-center justify-center gap-1.5 cursor-pointer"
-                    >
-                      <UserCheck className="w-3.5 h-3.5 text-amber-300" />
-                      <span>Colocar no Slot #{selectedSlot + 1}</span>
-                    </button>
-
-                    <button
-                      type="button"
-                      disabled={save.resources.gold < lvlCost.gold}
+                      disabled={selectedProg.level >= MAX_HUNTER_LEVEL || save.resources.gold < lvlCost.gold}
                       onClick={() => onLevelUp(selectedUnitId)}
                       className="px-3 py-2 rounded-md bg-amber-500 hover:bg-amber-400 disabled:bg-slate-800 disabled:text-slate-500 text-[#060912] text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer disabled:cursor-not-allowed"
                     >
                       <ArrowUpCircle className="w-3.5 h-3.5" />
-                      <span>Nv. +1 ({lvlCost.gold})</span>
+                      <span>
+                        {selectedProg.level >= MAX_HUNTER_LEVEL ? 'Nv. Máx' : `Nv. +1 (${lvlCost.gold})`}
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      disabled={
+                        selectedProg.awakening >= MAX_AWAKENING ||
+                        save.resources.ether < awkCost.ether ||
+                        save.resources.gold < awkCost.gold ||
+                        save.resources.fragments + selectedProg.fragments < awkCost.fragments
+                      }
+                      onClick={() => onAwaken(selectedUnitId)}
+                      className="px-3 py-2 rounded-md bg-fuchsia-600/85 hover:bg-fuchsia-500 disabled:bg-slate-800 disabled:text-slate-500 text-white text-xs font-medium cursor-pointer disabled:cursor-not-allowed"
+                    >
+                      {selectedProg.awakening >= MAX_AWAKENING
+                        ? 'Despertar (Máx)'
+                        : `Despertar ★${selectedProg.awakening + 1} · ${awkCost.ether} Éter`}
                     </button>
                   </div>
 
@@ -393,12 +420,17 @@ export function SquadView({
 
                     <button
                       type="button"
-                      disabled={selectedProg.skillLevel >= 10 || save.resources.gold < skillCost}
+                      disabled={selectedProg.skillLevel >= MAX_SKILL_LEVEL || save.resources.gold < skillCost}
                       onClick={() => onSkillUpgrade(selectedUnitId)}
                       className="px-3 py-2 rounded-md bg-[#16203a] hover:bg-[#1f2d52] disabled:bg-slate-800 disabled:text-slate-500 border border-slate-700 text-xs font-medium text-slate-200 cursor-pointer disabled:cursor-not-allowed"
                     >
                       Habilidade Nv.{selectedProg.skillLevel}→+1 ({skillCost})
                     </button>
+                  </div>
+
+                  <div className="text-[11px] font-mono tabular-nums text-slate-400 flex flex-wrap items-center justify-between gap-2 pt-0.5">
+                    <span>Frag. da unidade: {selectedProg.fragments} · Globais: {save.resources.fragments}</span>
+                    <span>XP Acumulado: {formatCompactNumber(save.resources.xpPool ?? 0)}</span>
                   </div>
                 </div>
 
@@ -457,14 +489,23 @@ export function SquadView({
                   </div>
                 )}
 
-                {/* Skills summary */}
+                {/* Skills summary (includes active passive) */}
                 <div className="space-y-1.5 pt-2 border-t border-slate-800/80">
                   <div className="text-xs font-medium text-slate-300">Habilidades da Classe</div>
                   <div className="space-y-1.5">
-                    {skills.slice(0, 4).map((sk) => (
+                    {skills.slice(0, 5).map((sk) => (
                       <div key={sk.id} className="text-xs flex items-baseline justify-between gap-2">
-                        <span className={sk.kind === 'supreme' ? 'text-amber-300 font-medium' : 'text-slate-200'}>
+                        <span
+                          className={
+                            sk.kind === 'supreme'
+                              ? 'text-amber-300 font-medium shrink-0'
+                              : sk.kind === 'passive'
+                              ? 'text-emerald-300 font-medium shrink-0'
+                              : 'text-slate-200 shrink-0'
+                          }
+                        >
                           {sk.name}
+                          {sk.kind === 'passive' ? ' (Passiva)' : ''}
                         </span>
                         <span className="text-[11px] text-slate-500 truncate">{sk.description}</span>
                       </div>
