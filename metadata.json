@@ -1,0 +1,6 @@
+{
+  "name": "ECLIPSE",
+  "description": "RPG Idle de fantasia urbana sombria. Desperte como comandante, recrute caçadores, configure prioridades táticas e conquiste Fendas dimensionais.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
